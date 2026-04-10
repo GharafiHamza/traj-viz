@@ -11,14 +11,12 @@ from jinja2 import Template
 from streamlit_folium import st_folium
 
 # ---------- Config ----------
-SIM_DATA_DIR = Path(r"C:\Users\ghara\Downloads\traj_viz\sim_data")
-LOGO_PATH    = Path(r"C:\Users\ghara\Downloads\traj_viz\ats_logo.png")
-COMPANY_URL  = "https://www.ariastechsolutions.com/"
+COMPANY_URL = "https://www.ariastechsolutions.com/"
 
-SLICK_GROUPS = {
-    "Slick 1": ["slick_1_part_1", "slick_1_part_2"],
-    "Slick 2": ["slick_2_part_1", "slick_2_part_2"],
-}
+# Paths relative to this file so they work locally and on Streamlit Cloud
+_APP_DIR  = Path(__file__).parent
+LOGO_PATH = _APP_DIR / "ats_logo.png"
+DEFAULT_SIM_DATA = _APP_DIR / "sim_data"
 
 
 # ---------- Helpers ----------
@@ -43,14 +41,32 @@ def load_folder(folder: Path):
         lines = f.readlines()
     px_size_x = float(lines[0].strip())
     px_size_y = float(lines[3].strip())
-    left  = float(lines[4].strip())
-    top   = float(lines[5].strip())
+    left   = float(lines[4].strip())
+    top    = float(lines[5].strip())
     right  = left + width  * px_size_x
     bottom = top  + height * px_size_y
-    bounds = [[bottom, left], [top, right]]
 
     frames = [encode_image_file(Path(ff)) for ff in frame_files]
-    return frames, bounds
+    return frames, [[bottom, left], [top, right]]
+
+
+def detect_slick_groups(sim_data_dir: Path) -> dict:
+    """
+    Scan sim_data_dir for folders named slick_N_part_M and group them.
+    Returns e.g. {"Slick 1": [Path(...part_1), Path(...part_2)], ...}
+    """
+    groups: dict = {}
+    if not sim_data_dir.exists():
+        return groups
+    for folder in sorted(sim_data_dir.iterdir()):
+        if not folder.is_dir():
+            continue
+        parts = folder.name.split("_")
+        # Expect at least "slick", "<N>", "part", "<M>"
+        if len(parts) >= 4 and parts[0] == "slick" and parts[2] == "part":
+            slick_label = f"Slick {parts[1]}"
+            groups.setdefault(slick_label, []).append(folder)
+    return groups
 
 
 # ---------- MacroElement ----------
@@ -207,40 +223,60 @@ with st.sidebar:
         )
 
     st.markdown("---")
+
+    # Dynamic sim_data path
+    sim_data_input = st.text_input(
+        "Simulation data folder",
+        value=str(DEFAULT_SIM_DATA),
+        help="Path to the folder containing slick_N_part_M subfolders.",
+    )
+    sim_data_dir = Path(sim_data_input.strip())
+
+    st.markdown("---")
     st.header("Simulations")
 
-    show_slick = {}
-    for slick_name in SLICK_GROUPS:
-        show_slick[slick_name] = st.checkbox(slick_name, value=True)
+    slick_groups = detect_slick_groups(sim_data_dir)
+
+    if not slick_groups:
+        st.warning("No slick folders found in the specified directory.")
+        st.stop()
+
+    show_slick = {name: st.checkbox(name, value=True) for name in slick_groups}
 
     st.markdown("---")
     initial_opacity = st.slider("Initial Opacity", 0.0, 1.0, 0.7, 0.05)
 
+
 # ---------- Pre-load all simulations ----------
 @st.cache_data(show_spinner="Loading simulation frames...")
-def load_all_simulations():
+def load_all_simulations(sim_data_str: str, group_names: tuple, group_folders: tuple):
+    """Cache keyed on the folder path + discovered group structure."""
     result = {}
-    for slick_name, folders in SLICK_GROUPS.items():
+    for slick_name, folders in zip(group_names, group_folders):
         parts = []
-        for folder_name in folders:
-            folder = SIM_DATA_DIR / folder_name
-            data = load_folder(folder)
+        for folder_path in folders:
+            data = load_folder(Path(folder_path))
             if data:
                 frames, bounds = data
-                parts.append({"name": folder_name, "frames": frames, "bounds": bounds})
+                parts.append({"name": Path(folder_path).name, "frames": frames, "bounds": bounds})
         result[slick_name] = parts
     return result
 
-all_slicks = load_all_simulations()
+# Build hashable args for cache key
+_group_names  = tuple(slick_groups.keys())
+_group_folders = tuple(tuple(str(p) for p in paths) for paths in slick_groups.values())
+
+all_slicks = load_all_simulations(str(sim_data_dir), _group_names, _group_folders)
 
 # ---------- Filter by checkbox ----------
 active_parts = []
 for slick_name, checked in show_slick.items():
     if checked:
-        active_parts.extend(all_slicks.get(slick_name, []))
-        part_count = len(all_slicks.get(slick_name, []))
-        frame_count = max((len(p["frames"]) for p in all_slicks.get(slick_name, [])), default=0)
-        st.sidebar.success(f"✅ {slick_name} — {part_count} parts · {frame_count} frames")
+        parts = all_slicks.get(slick_name, [])
+        active_parts.extend(parts)
+        if parts:
+            frame_count = max(len(p["frames"]) for p in parts)
+            st.sidebar.success(f"✅ {slick_name} — {len(parts)} parts · {frame_count} frames")
 
 if not active_parts:
     st.info("Select at least one slick in the sidebar.")

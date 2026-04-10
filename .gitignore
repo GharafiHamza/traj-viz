@@ -1,7 +1,6 @@
 __pycache__/
 *.pyc
 .env
-sim_data/
 mock_sim/
 *.html
 debug_*.py
